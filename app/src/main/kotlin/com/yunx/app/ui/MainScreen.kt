@@ -413,11 +413,13 @@ fun MainScreen(
     val popupAnnouncement by announcementViewModel.popup.collectAsState()
     LaunchedEffect(Unit) { announcementViewModel.checkStartup() }
 
-
+    val settings = remember { SettingsRepository(context) }
     val api = remember { QuarkApi() }
     val ucApi = remember { UCApi() }
     val xunleiApi = remember { XunleiApi() }
-    val baiduApi = remember { BaiduApi() }
+    val baiduApi = remember {
+        BaiduApi(downloadModeProvider = { settings.baiduDownloadMode })
+    }
     val appContext = context.applicationContext
     val c139Api = remember(appContext) {
         C139Api(deviceInfoProvider = { C139DeviceInfo.from(appContext) })
@@ -429,7 +431,6 @@ fun MainScreen(
     val lanzouApi = remember { LanzouApi() }
     val db = remember { AppDatabase.get(context) }
 
-    val settings = remember { SettingsRepository(context) }
     val repository = remember {
         QuarkAccountRepository(db.quarkAccountDao(), api)
     }
@@ -500,22 +501,9 @@ fun MainScreen(
     // 下载管理器：OkHttp 分片下载器 + Room 任务持久化 + 可配置线程数（设置页动态生效）
     // 下载客户端由全局 HttpClients 统一管理（大 Dispatcher 保障分片并发，不锁死 CDN host；
     // 并支持隐藏菜单「忽略 SSL 证书」开关，抓包调试时即时生效，无需重启）
+    // 下载管理器：全局单例，保证主界面与控制中心快捷悬浮窗共享同一套调度池
     val downloadManager = remember {
-        DownloadManager(
-            context = context,
-            dao = db.downloadTaskDao(),
-            downloader = ChunkDownloader({ HttpClients.downloadClient() }),
-            threadProvider = { platform -> settings.downloadThreadsFor(platform) },
-            // 自定义下载保存目录（SAF tree Uri），设置页可选，动态生效
-            saveDirProvider = { settings.downloadDirUri },
-            // 网络与下载策略（设置页可调，动态生效）：并发任务数 / 全局限速 / 失败重试
-            concurrencyProvider = { settings.maxConcurrentDownloads },
-            speedLimitProvider = { settings.downloadSpeedLimit },
-            retryCountProvider = { settings.downloadRetryCount },
-            // 锁屏保持下载 / 通知栏速度开关
-            keepWhenLockedProvider = { settings.keepDownloadWhenLocked },
-            showSpeedProvider = { settings.notificationShowSpeed }
-        )
+        com.yunx.app.data.download.DownloadManagerHolder.get(context)
     }
     // Android 9- 写公共 Download 需要 WRITE_EXTERNAL_STORAGE 运行时授权：
     // 下载完成保存前由 DownloadManager.storagePermissionProvider 触发动态申请，授权后自动继续保存
@@ -768,7 +756,7 @@ fun MainScreen(
     }
     // 视频解析仓库：解析页「视频解析」入口使用（与视频账号页共用同一份 Cookie 账号表）
     val videoParseRepository = remember {
-        VideoParseRepository(VideoAccountRepository(db.videoAccountDao()))
+        VideoParseRepository(VideoAccountRepository(db.videoAccountDao()), settings)
     }
     val resolveViewModel: ResolveViewModel = viewModel(
         factory = ResolveViewModel.Factory(
@@ -801,6 +789,17 @@ fun MainScreen(
             multiAccountDownloadProvider = { settings.multiAccountDownload },
             // 用 multiSourceActive()：C2 依赖 C1，关掉 C1 后这里也自动为 false（见 SettingsRepository）
             multiSourceDownloadProvider = { settings.multiSourceActive() },
+            // 详细文件命名：「全部下载」的文件夹名（开=平台_作者(@ID)_时间；关=作品标题）
+            detailedNamingProvider = { settings.mediaNamingDetailed },
+            // 批量下载是否新建文件夹（默认开=原有行为；关=平铺到默认目录）
+            batchFolderProvider = { settings.batchDownloadFolderEnabled },
+            // GitHub 下载镜像：与「关于 → 网络与更新」里的设置保持一致（留空用内置默认）。
+            // ★ 之前这里没注入，GitHub 文件下载始终用内置默认镜像，用户在设置里换镜像只影响
+            //   APK 更新下载；内置镜像不可达时（issue #269 的 0%），用户没有任何可切换的入口。
+            mirrorPrefixProvider = {
+                settings.githubMirrorPrefix?.takeIf { it.isNotBlank() }
+                    ?: UpdateChecker.MIRROR_PREFIX
+            },
             // 视频解析仓库（抖音/小红书/快手/微博/AcFun/B站/Pixiv）
             videoParseRepository = videoParseRepository
         )
